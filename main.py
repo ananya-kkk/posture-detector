@@ -1,201 +1,413 @@
+"""
+Main application for real-time posture detection system.
+Production-ready implementation with calibration, analytics, and alerts.
+"""
+
 import cv2
-import mediapipe as mp
-import numpy as np
 import time
-import math
+import sys
+from typing import Optional
 
-# Initialize MediaPipe Pose
-mp_pose = mp.solutions.pose
-mp_drawing = mp.solutions.drawing_utils
-pose = mp_pose.Pose(
-    static_image_mode=False,
-    model_complexity=1,
-    enable_segmentation=False,
-    min_detection_confidence=0.5,
-    min_tracking_confidence=0.5
-)
+from camera import Camera
+from pose_estimator import PoseEstimator
+from feature_extractor import FeatureExtractor, PostureFeatures
+from posture_classifier import PostureClassifier
+from alert_manager import AlertManager
+from utils import format_duration
 
-def calculate_angle(point1, point2, point3):
-    """
-    Calculate angle between three points
-    point2 is the vertex of the angle
-    """
-    # Convert to numpy arrays for easier calculation
-    a = np.array(point1)  # First point
-    b = np.array(point2)  # Vertex point
-    c = np.array(point3)  # Third point
-    
-    # Calculate vectors
-    ba = a - b
-    bc = c - b
-    
-    # Calculate angle using dot product
-    cosine_angle = np.dot(ba, bc) / (np.linalg.norm(ba) * np.linalg.norm(bc))
-    
-    # Prevent domain errors
-    cosine_angle = np.clip(cosine_angle, -1.0, 1.0)
-    
-    # Convert to degrees
-    angle = np.arccos(cosine_angle)
-    return np.degrees(angle)
 
-def check_posture(landmarks, image_width, image_height):
+class PostureDetectionApp:
     """
-    Check if posture is good or bad based on ear-shoulder-hip alignment
-    Returns True if posture is good, False if bad
+    Main application class for posture detection.
+    Orchestrates all components and manages application lifecycle.
     """
-    # Get landmark points (normalized coordinates)
-    left_ear = landmarks[mp_pose.PoseLandmark.LEFT_EAR.value]
-    left_shoulder = landmarks[mp_pose.PoseLandmark.LEFT_SHOULDER.value]
-    left_hip = landmarks[mp_pose.PoseLandmark.LEFT_HIP.value]
     
-    # Convert to pixel coordinates
-    ear_point = [left_ear.x * image_width, left_ear.y * image_height]
-    shoulder_point = [left_shoulder.x * image_width, left_shoulder.y * image_height]
-    hip_point = [left_hip.x * image_width, left_hip.y * image_height]
+    def __init__(
+        self,
+        camera_index: int = 0,
+        enable_calibration: bool = True,
+        calibration_duration: float = 10.0
+    ):
+        """
+        Initialize posture detection application.
+        
+        Args:
+            camera_index: Camera device index
+            enable_calibration: Whether to run calibration phase
+            calibration_duration: Duration of calibration in seconds
+        """
+        self.camera_index = camera_index
+        self.enable_calibration = enable_calibration
+        self.calibration_duration = calibration_duration
+        
+        # Initialize components
+        self.camera = Camera(camera_index=camera_index)
+        self.pose_estimator = PoseEstimator()
+        self.feature_extractor = FeatureExtractor()
+        self.classifier = PostureClassifier(
+            temporal_window_size=30,
+            bad_posture_threshold=60.0,
+            alert_duration_seconds=5.0
+        )
+        self.alert_manager = AlertManager(
+            alert_duration_threshold=5.0,
+            alert_cooldown=10.0
+        )
+        
+        # State
+        self.is_running = False
+        self.calibration_complete = False
     
-    # Calculate angle between ear-shoulder-hip
-    angle = calculate_angle(ear_point, shoulder_point, hip_point)
+    def run(self):
+        """Main application loop."""
+        print("\n" + "="*60)
+        print("POSTURE DETECTION SYSTEM")
+        print("="*60)
+        
+        # Start camera
+        if not self.camera.start():
+            print("Failed to start camera. Exiting.")
+            return
+        
+        # Run calibration if enabled
+        if self.enable_calibration:
+            if not self._run_calibration():
+                print("Calibration failed. Running without calibration.")
+        
+        # Run main detection loop
+        self._run_detection_loop()
+        
+        # Cleanup
+        self._cleanup()
     
-    # Good posture: angle should be close to 180 degrees (straight line)
-    # Bad posture: angle significantly less than 180 (forward head posture)
-    # Threshold: if angle < 160 degrees, consider it bad posture
-    return angle > 160, angle
-
-def play_alert_sound():
-    """
-    Play a simple beep sound (works on most systems)
-    You can replace this with a custom sound file if needed
-    """
-    try:
-        # This works on Windows
-        import winsound
-        winsound.Beep(1000, 500)  # Frequency: 1000Hz, Duration: 500ms
-    except ImportError:
+    def _run_calibration(self) -> bool:
+        """
+        Run calibration phase where user sits with good posture.
+        
+        Returns:
+            True if calibration successful, False otherwise
+        """
+        print("\n" + "="*60)
+        print("CALIBRATION PHASE")
+        print("="*60)
+        print(f"Duration: {self.calibration_duration} seconds")
+        print("\nInstructions:")
+        print("  1. Sit up straight with good posture")
+        print("  2. Keep your head level and shoulders relaxed")
+        print("  3. Face the camera directly")
+        print("  4. Stay still and maintain this posture")
+        print("\nCalibration will start in 3 seconds...")
+        
+        # Countdown
+        for i in range(3, 0, -1):
+            print(f"{i}...")
+            time.sleep(1)
+        
+        print("CALIBRATING... Please hold your posture!\n")
+        
+        calibration_start = time.time()
+        frame_width, frame_height = self.camera.get_dimensions()
+        samples_collected = 0
+        
+        while time.time() - calibration_start < self.calibration_duration:
+            # Read frame
+            ret, frame = self.camera.read_frame()
+            if not ret:
+                continue
+            
+            # Process pose
+            results = self.pose_estimator.process_frame(frame)
+            
+            if results:
+                # Extract landmarks
+                landmark_coords = self.pose_estimator.get_all_landmark_coords(
+                    results, frame_width, frame_height
+                )
+                
+                # Extract features
+                features = self.feature_extractor.extract_features(landmark_coords)
+                
+                if features:
+                    self.classifier.add_calibration_sample(features)
+                    samples_collected += 1
+                
+                # Draw pose on frame
+                self.pose_estimator.draw_landmarks(frame, results)
+            
+            # Calculate remaining time
+            elapsed = time.time() - calibration_start
+            remaining = self.calibration_duration - elapsed
+            
+            # Display calibration progress
+            progress_text = f"Calibrating: {remaining:.1f}s remaining"
+            cv2.putText(
+                frame, progress_text,
+                (10, 30),
+                cv2.FONT_HERSHEY_SIMPLEX,
+                1, (0, 255, 255), 2
+            )
+            
+            # Progress bar
+            bar_width = frame_width - 40
+            bar_height = 30
+            bar_x = 20
+            bar_y = 60
+            
+            progress_ratio = elapsed / self.calibration_duration
+            filled_width = int(bar_width * progress_ratio)
+            
+            # Draw progress bar
+            cv2.rectangle(frame, (bar_x, bar_y), (bar_x + bar_width, bar_y + bar_height), (255, 255, 255), 2)
+            cv2.rectangle(frame, (bar_x, bar_y), (bar_x + filled_width, bar_y + bar_height), (0, 255, 0), -1)
+            
+            cv2.imshow('Posture Detection - Calibration', frame)
+            
+            if cv2.waitKey(1) & 0xFF == ord('q'):
+                print("\nCalibration cancelled by user")
+                return False
+        
+        # Finalize calibration
+        success = self.classifier.finalize_calibration()
+        
+        if success:
+            print(f"\n✓ Calibration complete! Collected {samples_collected} samples")
+            print("Your baseline posture has been recorded.")
+            self.calibration_complete = True
+        else:
+            print(f"\n✗ Calibration failed. Only {samples_collected} samples collected.")
+        
+        print("\nStarting detection in 2 seconds...")
+        time.sleep(2)
+        
+        return success
+    
+    def _run_detection_loop(self):
+        """Main detection loop for real-time posture monitoring."""
+        print("\n" + "="*60)
+        print("POSTURE DETECTION ACTIVE")
+        print("="*60)
+        print("Press 'q' to quit and view session summary")
+        print("="*60 + "\n")
+        
+        self.is_running = True
+        frame_width, frame_height = self.camera.get_dimensions()
+        
+        while self.is_running:
+            # Read frame
+            ret, frame = self.camera.read_frame()
+            if not ret:
+                print("Failed to read frame")
+                break
+            
+            # Process pose
+            results = self.pose_estimator.process_frame(frame)
+            
+            if results:
+                # Extract landmarks
+                landmark_coords = self.pose_estimator.get_all_landmark_coords(
+                    results, frame_width, frame_height
+                )
+                
+                # Extract features
+                features = self.feature_extractor.extract_features(landmark_coords)
+                
+                if features:
+                    # Update classifier and get score
+                    posture_score = self.classifier.update(features)
+                    is_good = self.classifier.is_good_posture(posture_score)
+                    status = self.classifier.get_posture_status(posture_score)
+                    
+                    # Update alert manager
+                    should_alert, bad_duration = self.alert_manager.update(
+                        is_good,
+                        posture_score,
+                        features.to_dict()
+                    )
+                    
+                    # Draw visualization
+                    self._draw_visualization(
+                        frame, features, posture_score, is_good, status,
+                        should_alert, bad_duration
+                    )
+                    
+                    # Draw pose landmarks
+                    self.pose_estimator.draw_landmarks(frame, results)
+                
+                else:
+                    self._draw_no_features_message(frame)
+            
+            else:
+                self._draw_no_pose_message(frame)
+            
+            # Display frame
+            cv2.imshow('Posture Detection', frame)
+            
+            # Check for quit
+            if cv2.waitKey(1) & 0xFF == ord('q'):
+                self.is_running = False
+    
+    def _draw_visualization(
+        self,
+        frame,
+        features: PostureFeatures,
+        score: float,
+        is_good: bool,
+        status: str,
+        should_alert: bool,
+        bad_duration: float
+    ):
+        """
+        Draw posture visualization on frame.
+        
+        Args:
+            frame: Image frame to draw on
+            features: Current posture features
+            score: Posture score (0-100)
+            is_good: Whether posture is good
+            status: Posture status string
+            should_alert: Whether alert is active
+            bad_duration: Duration of bad posture
+        """
+        height, width = frame.shape[:2]
+        
+        # Color based on posture quality
+        if is_good:
+            color = (0, 255, 0)  # Green
+        else:
+            color = (0, 0, 255)  # Red
+        
+        # Posture score (large, prominent)
+        score_text = f"Score: {score:.1f}"
+        cv2.putText(frame, score_text, (10, 40), cv2.FONT_HERSHEY_SIMPLEX, 1.2, color, 3)
+        
+        # Status text
+        status_text = f"Status: {status}"
+        cv2.putText(frame, status_text, (10, 80), cv2.FONT_HERSHEY_SIMPLEX, 0.8, color, 2)
+        
+        # Posture score bar
+        bar_x = 10
+        bar_y = 100
+        bar_width = 300
+        bar_height = 30
+        
+        # Background
+        cv2.rectangle(frame, (bar_x, bar_y), (bar_x + bar_width, bar_y + bar_height), (255, 255, 255), 2)
+        
+        # Filled portion based on score
+        filled_width = int(bar_width * (score / 100))
+        cv2.rectangle(frame, (bar_x, bar_y), (bar_x + filled_width, bar_y + bar_height), color, -1)
+        
+        # Bad posture duration warning
+        if not is_good and bad_duration > 0:
+            duration_text = f"Bad Posture: {bad_duration:.1f}s"
+            cv2.putText(frame, duration_text, (10, 150), cv2.FONT_HERSHEY_SIMPLEX, 0.7, (0, 0, 255), 2)
+        
+        # Alert warning (large, centered)
+        if should_alert:
+            alert_text = "SIT UP STRAIGHT!"
+            text_size = cv2.getTextSize(alert_text, cv2.FONT_HERSHEY_SIMPLEX, 2, 3)[0]
+            text_x = (width - text_size[0]) // 2
+            text_y = height // 2
+            
+            # Draw alert text with background
+            cv2.rectangle(
+                frame,
+                (text_x - 10, text_y - text_size[1] - 10),
+                (text_x + text_size[0] + 10, text_y + 10),
+                (0, 0, 0),
+                -1
+            )
+            cv2.putText(frame, alert_text, (text_x, text_y), cv2.FONT_HERSHEY_SIMPLEX, 2, (0, 0, 255), 3)
+        
+        # Feature details (small, bottom-left)
+        y_offset = height - 100
+        detail_color = (200, 200, 200)
+        font_scale = 0.5
+        
+        cv2.putText(frame, f"Neck Angle: {features.neck_angle:.1f}°", 
+                   (10, y_offset), cv2.FONT_HERSHEY_SIMPLEX, font_scale, detail_color, 1)
+        cv2.putText(frame, f"Shoulder Align: {features.shoulder_alignment:.1f}px", 
+                   (10, y_offset + 20), cv2.FONT_HERSHEY_SIMPLEX, font_scale, detail_color, 1)
+        cv2.putText(frame, f"Spine Tilt: {features.spine_tilt:.1f}px", 
+                   (10, y_offset + 40), cv2.FONT_HERSHEY_SIMPLEX, font_scale, detail_color, 1)
+        
+        # Instructions (bottom-right)
+        cv2.putText(frame, "Press 'q' to quit", 
+                   (width - 180, height - 20), cv2.FONT_HERSHEY_SIMPLEX, 0.6, (255, 255, 255), 1)
+    
+    def _draw_no_pose_message(self, frame):
+        """Draw message when no pose is detected."""
+        cv2.putText(
+            frame,
+            "No pose detected. Please sit in view of camera.",
+            (10, 40),
+            cv2.FONT_HERSHEY_SIMPLEX,
+            0.8,
+            (0, 255, 255),
+            2
+        )
+    
+    def _draw_no_features_message(self, frame):
+        """Draw message when features cannot be extracted."""
+        cv2.putText(
+            frame,
+            "Cannot extract features. Ensure full body is visible.",
+            (10, 40),
+            cv2.FONT_HERSHEY_SIMPLEX,
+            0.8,
+            (0, 255, 255),
+            2
+        )
+    
+    def _cleanup(self):
+        """Cleanup resources and display session summary."""
+        print("\nShutting down...")
+        
+        # End any ongoing event
+        self.alert_manager.analytics.end_event()
+        
+        # Release resources
+        self.camera.release()
+        self.pose_estimator.close()
+        cv2.destroyAllWindows()
+        
+        # Print session summary
+        self.alert_manager.print_session_summary()
+        
+        # Export data
         try:
-            # This works on macOS/Linux
-            import os
-            os.system('afplay /System/Library/Sounds/Ping.aiff')
-        except:
-            # Fallback - print to console
-            print("\a")  # ASCII bell character
+            self.alert_manager.analytics.export_to_csv('posture_session.csv')
+            self.alert_manager.analytics.export_to_json('posture_session.json')
+            print("Session data exported successfully!")
+        except Exception as e:
+            print(f"Error exporting data: {e}")
+        
+        print("\nThank you for using Posture Detection System!")
+
 
 def main():
-    # Initialize video capture
-    cap = cv2.VideoCapture(0)  # 0 for default camera
+    """Entry point for the application."""
+    try:
+        # Configuration
+        ENABLE_CALIBRATION = True  # Set to False to skip calibration
+        CALIBRATION_DURATION = 10.0  # seconds
+        
+        # Create and run application
+        app = PostureDetectionApp(
+            camera_index=0,
+            enable_calibration=ENABLE_CALIBRATION,
+            calibration_duration=CALIBRATION_DURATION
+        )
+        
+        app.run()
     
-    # Check if camera opened successfully
-    if not cap.isOpened():
-        print("Error: Could not open camera")
-        return
-    
-    # Variables for tracking bad posture duration
-    bad_posture_start_time = None
-    warning_displayed = False
-    last_alert_time = 0
-    alert_interval = 10  # seconds between alerts
-    
-    print("Posture Detection Started!")
-    print("Press 'q' to quit")
-    print("Sit up straight and look at the camera")
-    
-    while True:
-        # Read frame from camera
-        ret, frame = cap.read()
-        if not ret:
-            print("Error: Could not read frame")
-            break
-        
-        # Flip frame horizontally for mirror effect
-        frame = cv2.flip(frame, 1)
-        
-        # Get frame dimensions
-        height, width, _ = frame.shape
-        
-        # Convert BGR to RGB for MediaPipe
-        rgb_frame = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
-        
-        # Process the frame with MediaPipe Pose
-        results = pose.process(rgb_frame)
-        
-        # Draw pose landmarks on the frame
-        if results.pose_landmarks:
-            mp_drawing.draw_landmarks(
-                frame, 
-                results.pose_landmarks, 
-                mp_pose.POSE_CONNECTIONS
-            )
-            
-            # Check posture
-            is_good_posture, angle = check_posture(
-                results.pose_landmarks.landmark, 
-                width, 
-                height
-            )
-            
-            current_time = time.time()
-            
-            if is_good_posture:
-                # Reset bad posture timer
-                bad_posture_start_time = None
-                warning_displayed = False
-                
-                # Display good posture message
-                cv2.putText(frame, f"Good Posture! Angle: {angle:.1f}°", 
-                           (10, 30), cv2.FONT_HERSHEY_SIMPLEX, 1, (0, 255, 0), 2)
-                
-            else:
-                # Track bad posture duration
-                if bad_posture_start_time is None:
-                    bad_posture_start_time = current_time
-                
-                bad_posture_duration = current_time - bad_posture_start_time
-                
-                # Display bad posture warning
-                cv2.putText(frame, f"Bad Posture! Angle: {angle:.1f}°", 
-                           (10, 30), cv2.FONT_HERSHEY_SIMPLEX, 1, (0, 0, 255), 2)
-                
-                cv2.putText(frame, f"Duration: {bad_posture_duration:.1f}s", 
-                           (10, 70), cv2.FONT_HERSHEY_SIMPLEX, 1, (0, 0, 255), 2)
-                
-                # If bad posture for more than 5 seconds
-                if bad_posture_duration > 5:
-                    if not warning_displayed:
-                        warning_displayed = True
-                        print("WARNING: Bad posture detected for more than 5 seconds!")
-                    
-                    # Display warning on screen
-                    cv2.putText(frame, "SIT UP STRAIGHT!", 
-                               (width//2 - 200, height//2), 
-                               cv2.FONT_HERSHEY_SIMPLEX, 2, (0, 0, 255), 3)
-                    
-                    # Play alert sound (with interval to avoid spam)
-                    if current_time - last_alert_time > alert_interval:
-                        play_alert_sound()
-                        last_alert_time = current_time
-        
-        else:
-            # No pose detected
-            cv2.putText(frame, "No pose detected. Please sit in view of camera.", 
-                       (10, 30), cv2.FONT_HERSHEY_SIMPLEX, 1, (0, 255, 255), 2)
-        
-        # Add instructions
-        cv2.putText(frame, "Press 'q' to quit", 
-                   (width - 200, height - 20), 
-                   cv2.FONT_HERSHEY_SIMPLEX, 0.6, (255, 255, 255), 1)
-        
-        # Display the frame
-        cv2.imshow('Posture Detection', frame)
-        
-        # Check for quit key
-        if cv2.waitKey(1) & 0xFF == ord('q'):
-            break
-    
-    # Cleanup
-    cap.release()
-    cv2.destroyAllWindows()
-    pose.close()
-    print("Application closed.")
+    except KeyboardInterrupt:
+        print("\n\nApplication interrupted by user")
+    except Exception as e:
+        print(f"\nError: {e}")
+        import traceback
+        traceback.print_exc()
+
 
 if __name__ == "__main__":
     main()
